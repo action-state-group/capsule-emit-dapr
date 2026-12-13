@@ -396,3 +396,43 @@ func TestAnchor_AHugeRetryAfterSendsOneRequest(t *testing.T) {
 		t.Fatalf("an out-of-range Retry-After exceeds the window, got calls=%d slept=%v", calls.Load(), clk.slept)
 	}
 }
+
+func TestAnchor_AMalformedRetryAfterIsIgnoredNotInfinite(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "9223372036854775808000x")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		okReceipt(w)
+	}))
+	defer srv.Close()
+	clk := &fakeClock{t: time.Unix(0, 0)}
+	res := Anchor(context.Background(), "aa11", Config{URL: srv.URL, RetryWindow: 3 * time.Minute, Now: clk.now, Sleep: clk.sleep})
+	if !res.Anchored || len(clk.slept) != 1 || clk.slept[0] != time.Second {
+		t.Fatalf("a malformed Retry-After falls back to the 1 s backoff, got anchored=%v slept=%v", res.Anchored, clk.slept)
+	}
+}
+
+func TestAnchor_AStalledProcessDoesNotStartAScheduledAttemptPastTheWindow(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	clk := &fakeClock{t: time.Unix(0, 0)}
+	stall := func(_ context.Context, d time.Duration) error {
+		clk.slept = append(clk.slept, d)
+		clk.t = clk.t.Add(d)
+		if len(clk.slept) == 8 { // the 8th wait (a 30 s backoff step) is overrun by a stalled process
+			clk.t = clk.t.Add(time.Hour)
+		}
+		return nil
+	}
+	res := Anchor(context.Background(), "aa11", Config{URL: srv.URL, RetryWindow: 3 * time.Minute, Now: clk.now, Sleep: stall})
+	if res.Anchored || calls.Load() != 8 {
+		t.Fatalf("no attempt may start after the window when a wait overran it, got calls=%d", calls.Load())
+	}
+}

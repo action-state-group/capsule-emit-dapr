@@ -145,12 +145,16 @@ func Anchor(ctx context.Context, capsuleID string, cfg Config) Result {
 		if retryAfter > wait {
 			wait = retryAfter // a valid Retry-After is never shortened by the cap
 		}
-		if wait > remaining {
+		last := wait >= remaining
+		if last {
 			wait = remaining // one last attempt at the end of the window
 		}
 		if err := sleep(ctx, wait); err != nil {
 			res.Err = fmt.Errorf("%w; retry wait ended: %w", res.Err, err)
 			return res
+		}
+		if !last && now().After(deadline) {
+			return res // woke after the window (a stalled process): the scheduled attempt is no longer due
 		}
 		if delay *= 2; delay > retryCap {
 			delay = retryCap
@@ -178,7 +182,7 @@ func retryAfterOf(h http.Header, now time.Time) time.Duration {
 		return 0
 	}
 	secs, err := strconv.ParseUint(v, 10, 64)
-	if errors.Is(err, strconv.ErrRange) {
+	if errors.Is(err, strconv.ErrRange) && strings.Trim(v, "0123456789") == "" {
 		return time.Duration(math.MaxInt64) // all digits, beyond uint64
 	}
 	if err == nil {
@@ -231,9 +235,7 @@ func anchorOnce(ctx context.Context, capsuleID string, cfg Config, now func() ti
 	if err != nil {
 		// A response together with an error means the client refused it on
 		// purpose (CheckRedirect): retrying would meet the same refusal.
-		if resp != nil {
-			resp.Body.Close()
-		}
+		// (Client.Do has already closed that response's body.)
 		return Result{Anchored: false, URL: anchorURL, Err: fmt.Errorf("anchoring failed (capsule remains valid and self_attested): %w", err)}, resp == nil, 0
 	}
 	defer resp.Body.Close()
