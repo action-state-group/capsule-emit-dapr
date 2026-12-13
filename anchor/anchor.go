@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -148,7 +149,7 @@ func Anchor(ctx context.Context, capsuleID string, cfg Config) Result {
 			wait = remaining // one last attempt at the end of the window
 		}
 		if err := sleep(ctx, wait); err != nil {
-			res.Err = fmt.Errorf("%w (retry wait ended: %v)", res.Err, err)
+			res.Err = fmt.Errorf("%w; retry wait ended: %w", res.Err, err)
 			return res
 		}
 		if delay *= 2; delay > retryCap {
@@ -176,7 +177,11 @@ func retryAfterOf(h http.Header, now time.Time) time.Duration {
 	if v == "" {
 		return 0
 	}
-	if secs, err := strconv.ParseUint(v, 10, 64); err == nil {
+	secs, err := strconv.ParseUint(v, 10, 64)
+	if errors.Is(err, strconv.ErrRange) {
+		return time.Duration(math.MaxInt64) // all digits, beyond uint64
+	}
+	if err == nil {
 		if secs > uint64(math.MaxInt64/int64(time.Second)) {
 			return time.Duration(math.MaxInt64)
 		}
@@ -224,7 +229,12 @@ func anchorOnce(ctx context.Context, capsuleID string, cfg Config, now func() ti
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return Result{Anchored: false, URL: anchorURL, Err: fmt.Errorf("anchoring failed (capsule remains valid and self_attested): %w", err)}, true, 0
+		// A response together with an error means the client refused it on
+		// purpose (CheckRedirect): retrying would meet the same refusal.
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return Result{Anchored: false, URL: anchorURL, Err: fmt.Errorf("anchoring failed (capsule remains valid and self_attested): %w", err)}, resp == nil, 0
 	}
 	defer resp.Body.Close()
 

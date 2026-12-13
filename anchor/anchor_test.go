@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -292,7 +291,7 @@ func TestAnchor_ASleepErrorIsReportedWithTheLastFailure(t *testing.T) {
 	boom := errors.New("sleep broke")
 	res := Anchor(context.Background(), "aa11", Config{URL: srv.URL, RetryWindow: 3 * time.Minute,
 		Sleep: func(context.Context, time.Duration) error { return boom }})
-	if res.Anchored || res.Err == nil || !strings.Contains(res.Err.Error(), "sleep broke") || !strings.Contains(res.Err.Error(), "HTTP 503") {
+	if res.Anchored || res.Err == nil || !errors.Is(res.Err, boom) || !strings.Contains(res.Err.Error(), "HTTP 503") {
 		t.Fatalf("want both the 503 and the sleep error, got %v", res.Err)
 	}
 }
@@ -358,18 +357,42 @@ func TestRetryAfterOf(t *testing.T) {
 		{"negative", "-5", 0},
 		{"garbage", "soon", 0},
 		{"overflowing seconds", "9223372037", time.Duration(1<<63 - 1)},
-		{"beyond uint64", strconv.FormatUint(1<<63, 10) + "000", 0},
+		{"beyond uint64", "9223372036854775808000", time.Duration(1<<63 - 1)},
 	}
 	for _, c := range cases {
 		got := retryAfterOf(h(c.v), now)
-		if c.name == "beyond uint64" { // unparseable as a number: ignored, never negative
-			if got < 0 {
-				t.Errorf("%s: negative %v", c.name, got)
-			}
-			continue
-		}
 		if got != c.want {
 			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+func TestAnchor_ARefusedRedirectIsFinal(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Redirect(w, r, "/elsewhere", http.StatusFound)
+	}))
+	defer srv.Close()
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirects refused") }}
+	clk := &fakeClock{t: time.Unix(0, 0)}
+	res := Anchor(context.Background(), "aa11", Config{URL: srv.URL, Client: client, RetryWindow: 3 * time.Minute, Now: clk.now, Sleep: clk.sleep})
+	if res.Anchored || calls.Load() != 1 || len(clk.slept) != 0 {
+		t.Fatalf("a refused redirect must not be retried, got calls=%d slept=%v", calls.Load(), clk.slept)
+	}
+}
+
+func TestAnchor_AHugeRetryAfterSendsOneRequest(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Retry-After", "9223372036854775808000")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	clk := &fakeClock{t: time.Unix(0, 0)}
+	res := Anchor(context.Background(), "aa11", Config{URL: srv.URL, RetryWindow: 3 * time.Minute, Now: clk.now, Sleep: clk.sleep})
+	if res.Anchored || calls.Load() != 1 || len(clk.slept) != 0 {
+		t.Fatalf("an out-of-range Retry-After exceeds the window, got calls=%d slept=%v", calls.Load(), clk.slept)
 	}
 }
