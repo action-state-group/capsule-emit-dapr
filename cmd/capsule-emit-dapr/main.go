@@ -19,7 +19,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/action-state-group/capsule-emit-dapr/aacexport"
 	"github.com/action-state-group/capsule-emit-dapr/anchor"
@@ -31,7 +30,8 @@ func main() {
 	operator := flag.String("operator", "", "override the operator field instead of using the SPIFFE trust domain")
 	doAnchor := flag.Bool("anchor", false, "attempt to anchor the resulting capsule_id (non-fatal on failure)")
 	anchorURL := flag.String("anchor-url", anchor.DefaultURL, "anchor service URL")
-	anchorTimeout := flag.Duration("anchor-timeout", anchor.DefaultTimeout, "timeout spanning the anchor fetch and body read")
+	anchorTimeout := flag.Duration("anchor-timeout", anchor.DefaultTimeout, "timeout for one anchor attempt, spanning its fetch and body read")
+	anchorRetry := flag.Duration("anchor-retry", anchor.DefaultRetryWindow, "how long to keep retrying an anchor that answers 429/502/503/504 or does not connect (honours Retry-After); 0 tries once")
 	flag.Parse()
 
 	if *dir == "" {
@@ -64,9 +64,9 @@ func main() {
 	fmt.Println(string(out))
 
 	if *doAnchor {
-		ctx, cancel := context.WithTimeout(context.Background(), *anchorTimeout+time.Second)
-		defer cancel()
-		res := anchor.Anchor(ctx, capsuleID, anchor.Config{URL: *anchorURL, Timeout: *anchorTimeout})
+		// The library bounds the call: each attempt by -anchor-timeout, and no
+		// retry starts after -anchor-retry.
+		res := anchor.Anchor(context.Background(), capsuleID, anchor.Config{URL: *anchorURL, Timeout: *anchorTimeout, RetryWindow: *anchorRetry})
 		if res.Anchored {
 			fmt.Fprintf(os.Stderr, "anchored: leaf_index=%d tree_size=%d entry_hash=%s\n", res.LeafIndex, res.TreeSize, res.EntryHash)
 			fmt.Fprintln(os.Stderr, "note: the printed capsule above is still assurance.attestation_mode=self_attested; "+
