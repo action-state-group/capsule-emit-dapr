@@ -81,7 +81,12 @@ If you are a Dapr/Diagrid maintainer reading this: please treat every
    fetch and the subsequent (size-bounded) body read. Anchoring failure is
    always non-fatal and reported as a `Result{Anchored: false, Err: ...}` —
    the capsule remains a complete, valid, `self_attested` Agent Action
-   Capsule whether or not anchoring succeeds.
+   Capsule whether or not anchoring succeeds. `Config.RetryWindow` (the CLI's
+   `-anchor-retry`, default 3 minutes) keeps retrying a 429/502/503/504 or a
+   connection failure, honouring `Retry-After`, so a short outage of the
+   anchor (Cloud SQL maintenance answers 503) still ends in a receipt;
+   `/v1/digest` is idempotent, so a retry never adds a second log entry.
+   `-anchor-timeout` bounds one attempt.
 4. **`cmd/capsule-emit-dapr/`** — a CLI: `-dir <fixture-dir>` reads a directory
    of state-store-shaped fixture files (one JSON file per state-store key —
    see "Fixture file format" below), verifies the chain, and prints the
@@ -305,7 +310,11 @@ cert-rotation path.
   non-200 response is reported as non-fatal; a slow-body server is cut off
   by the configured timeout (proving the timeout spans the body read, not
   just the initial fetch); a connection failure (closed port) is reported as
-  non-fatal.
+  non-fatal; a 503 or 429 is retried until the service recovers (a 170 s
+  outage inside the 3 minute window still anchors), `Retry-After` is honoured
+  over the backoff cap and a `Retry-After` beyond the window is not waited
+  for, a 400 is never retried, a response lost mid-body or a timed-out
+  attempt is retried, and no `RetryWindow` tries once.
 
 Run `go test ./... -v` to see every case by name.
 

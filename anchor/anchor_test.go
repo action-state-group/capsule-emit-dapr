@@ -6,9 +6,28 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+// fakeClock is a clock whose Sleep advances it, so a retry test never waits.
+type fakeClock struct {
+	t     time.Time
+	slept []time.Duration
+}
+
+func (c *fakeClock) now() time.Time { return c.t }
+func (c *fakeClock) sleep(_ context.Context, d time.Duration) error {
+	c.slept = append(c.slept, d)
+	c.t = c.t.Add(d)
+	return nil
+}
+
+func okReceipt(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(digestResponse{ReceiptB64: "ZmFrZQ==", EntryHash: "ab", LeafIndex: 1, TreeSize: 2})
+}
 
 func TestAnchor_Success(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -91,5 +110,141 @@ func TestAnchor_ConnectionFailureNonFatal(t *testing.T) {
 	}
 	if res.Err == nil {
 		t.Fatal("Anchor: expected a non-nil Err")
+	}
+}
+
+func TestAnchor_RetriesA503UntilTheServiceRecovers(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) <= 3 {
+			w.Header().Set("Retry-After", "5")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		okReceipt(w)
+	}))
+	defer srv.Close()
+
+	clk := &fakeClock{t: time.Unix(0, 0)}
+	res := Anchor(context.Background(), "aa11", Config{URL: srv.URL, RetryWindow: 3 * time.Minute, Now: clk.now, Sleep: clk.sleep})
+	if !res.Anchored || calls.Load() != 4 {
+		t.Fatalf("want anchored on the 4th call, got Anchored=%v calls=%d err=%v", res.Anchored, calls.Load(), res.Err)
+	}
+	for _, d := range clk.slept {
+		if d < 5*time.Second {
+			t.Errorf("waited %v, less than Retry-After 5s: %v", d, clk.slept)
+		}
+	}
+}
+
+func TestAnchor_RecoversAfterANinetySecondOutage(t *testing.T) {
+	clk := &fakeClock{t: time.Unix(0, 0)}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if clk.t.Sub(time.Unix(0, 0)) < 170*time.Second {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		okReceipt(w)
+	}))
+	defer srv.Close()
+	res := Anchor(context.Background(), "aa11", Config{URL: srv.URL, RetryWindow: 3 * time.Minute, Now: clk.now, Sleep: clk.sleep})
+	if !res.Anchored {
+		t.Fatalf("a service back after 170 s must be anchored inside the 3 minute window: %v", res.Err)
+	}
+}
+
+func TestAnchor_Retries429HonouringRetryAfterOverTheBackoffCap(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "90") // longer than the 30 s backoff cap
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		okReceipt(w)
+	}))
+	defer srv.Close()
+	clk := &fakeClock{t: time.Unix(0, 0)}
+	res := Anchor(context.Background(), "aa11", Config{URL: srv.URL, RetryWindow: 3 * time.Minute, Now: clk.now, Sleep: clk.sleep})
+	if !res.Anchored || len(clk.slept) != 1 || clk.slept[0] != 90*time.Second {
+		t.Fatalf("want one 90s wait then success, got anchored=%v slept=%v", res.Anchored, clk.slept)
+	}
+}
+
+func TestAnchor_GivesUpWhenRetryAfterIsBeyondTheWindow(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Retry-After", "600")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	clk := &fakeClock{t: time.Unix(0, 0)}
+	res := Anchor(context.Background(), "aa11", Config{URL: srv.URL, RetryWindow: 3 * time.Minute, Now: clk.now, Sleep: clk.sleep})
+	if res.Anchored || res.Err == nil || calls.Load() != 1 || len(clk.slept) != 0 {
+		t.Fatalf("want the first failure returned without waiting, got anchored=%v calls=%d slept=%v err=%v", res.Anchored, calls.Load(), clk.slept, res.Err)
+	}
+}
+
+func TestAnchor_NoRetryWindowTriesOnce(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	res := Anchor(context.Background(), "aa11", Config{URL: srv.URL})
+	if res.Anchored || calls.Load() != 1 {
+		t.Fatalf("zero RetryWindow must try once, got calls=%d", calls.Load())
+	}
+}
+
+func TestAnchor_DoesNotRetryARefusal(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	clk := &fakeClock{t: time.Unix(0, 0)}
+	res := Anchor(context.Background(), "nothex", Config{URL: srv.URL, RetryWindow: 3 * time.Minute, Now: clk.now, Sleep: clk.sleep})
+	if res.Anchored || calls.Load() != 1 {
+		t.Fatalf("a 400 is final, got calls=%d", calls.Load())
+	}
+}
+
+func TestAnchor_RetriesAfterAResponseLostMidBody(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("{")) // the connection ends before the body does
+			return
+		}
+		okReceipt(w) // the idempotent endpoint returns the original receipt
+	}))
+	defer srv.Close()
+	clk := &fakeClock{t: time.Unix(0, 0)}
+	res := Anchor(context.Background(), "aa11", Config{URL: srv.URL, RetryWindow: 3 * time.Minute, Now: clk.now, Sleep: clk.sleep})
+	if !res.Anchored || calls.Load() != 2 {
+		t.Fatalf("want anchored on the 2nd call, got anchored=%v calls=%d err=%v", res.Anchored, calls.Load(), res.Err)
+	}
+}
+
+func TestAnchor_ARetriedAttemptKeepsItsOwnTimeout(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			time.Sleep(300 * time.Millisecond) // a delayed response past the per-attempt timeout
+			return
+		}
+		okReceipt(w)
+	}))
+	defer srv.Close()
+	clk := &fakeClock{t: time.Unix(0, 0)}
+	res := Anchor(context.Background(), "aa11", Config{URL: srv.URL, Timeout: 50 * time.Millisecond, RetryWindow: 3 * time.Minute, Now: clk.now, Sleep: clk.sleep})
+	if !res.Anchored || calls.Load() != 2 {
+		t.Fatalf("a timed-out attempt must be retried, got anchored=%v calls=%d err=%v", res.Anchored, calls.Load(), res.Err)
 	}
 }
