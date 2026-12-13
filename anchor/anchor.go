@@ -16,8 +16,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -51,7 +54,9 @@ type Config struct {
 	// mid-body cannot hang the caller past Timeout.
 	Timeout time.Duration
 
-	// RetryWindow is how long Anchor keeps retrying after the service
+	// RetryWindow is how long after the first attempt a retry may still
+	// start (so a call lasts at most RetryWindow plus one Timeout). Anchor
+	// keeps retrying after the service
 	// answers 429, 502, 503 or 504, or the request fails to connect, such
 	// as during Cloud SQL maintenance, when the witness answers 503 with
 	// Retry-After. Zero (the default) tries once. /v1/digest is idempotent
@@ -109,8 +114,8 @@ const (
 
 // Anchor POSTs capsuleID to the configured anchor endpoint. It never
 // returns an error via panic and never blocks longer than cfg.Timeout per
-// attempt (or DefaultTimeout), nor longer than cfg.RetryWindow in all when
-// that is set: the returned Result always has Anchored=false and a
+// attempt (or DefaultTimeout); with cfg.RetryWindow set, no retry starts
+// after the window (nor after ctx's own deadline): the returned Result always has Anchored=false and a
 // descriptive Err on any failure — invalid input, network failure,
 // timeout, non-200 response, or an unparseable response body.
 func Anchor(ctx context.Context, capsuleID string, cfg Config) Result {
@@ -122,9 +127,12 @@ func Anchor(ctx context.Context, capsuleID string, cfg Config) Result {
 		sleep = sleepContext
 	}
 	deadline := now().Add(cfg.RetryWindow)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d // the caller's own deadline ends the window too
+	}
 	delay := retryBase
 	for {
-		res, retryable, retryAfter := anchorOnce(ctx, capsuleID, cfg)
+		res, retryable, retryAfter := anchorOnce(ctx, capsuleID, cfg, now)
 		if res.Anchored || !retryable || ctx.Err() != nil {
 			return res
 		}
@@ -140,6 +148,7 @@ func Anchor(ctx context.Context, capsuleID string, cfg Config) Result {
 			wait = remaining // one last attempt at the end of the window
 		}
 		if err := sleep(ctx, wait); err != nil {
+			res.Err = fmt.Errorf("%w (retry wait ended: %v)", res.Err, err)
 			return res
 		}
 		if delay *= 2; delay > retryCap {
@@ -160,13 +169,17 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 }
 
 // retryAfterOf reads Retry-After as delta-seconds or an HTTP-date; zero when
-// absent or unreadable.
+// absent, unreadable or already past. A number too large for a Duration is
+// returned as the largest Duration, so the caller sees it exceeds any window.
 func retryAfterOf(h http.Header, now time.Time) time.Duration {
-	v := h.Get("Retry-After")
+	v := strings.TrimSpace(h.Get("Retry-After"))
 	if v == "" {
 		return 0
 	}
-	if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
+	if secs, err := strconv.ParseUint(v, 10, 64); err == nil {
+		if secs > uint64(math.MaxInt64/int64(time.Second)) {
+			return time.Duration(math.MaxInt64)
+		}
 		return time.Duration(secs) * time.Second
 	}
 	if at, err := http.ParseTime(v); err == nil && at.After(now) {
@@ -178,7 +191,7 @@ func retryAfterOf(h http.Header, now time.Time) time.Duration {
 // anchorOnce makes one attempt and says whether a failure is worth retrying
 // (the service said to come back, or no answer came) and how long it asked
 // to wait.
-func anchorOnce(ctx context.Context, capsuleID string, cfg Config) (Result, bool, time.Duration) {
+func anchorOnce(ctx context.Context, capsuleID string, cfg Config, now func() time.Time) (Result, bool, time.Duration) {
 	anchorURL := cfg.URL
 	if anchorURL == "" {
 		anchorURL = DefaultURL
@@ -186,6 +199,9 @@ func anchorOnce(ctx context.Context, capsuleID string, cfg Config) (Result, bool
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = DefaultTimeout
+	}
+	if u, err := url.Parse(anchorURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return Result{Anchored: false, URL: anchorURL, Err: fmt.Errorf("anchor URL %q is not an http(s) URL", anchorURL)}, false, 0
 	}
 	client := cfg.Client
 	if client == nil {
@@ -216,16 +232,23 @@ func anchorOnce(ctx context.Context, capsuleID string, cfg Config) (Result, bool
 	// the underlying transport unblocks any in-flight Read on resp.Body
 	// with a context error, so a slow-body server cannot hold this call
 	// open past Timeout.
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
-	if err != nil {
-		return Result{Anchored: false, URL: anchorURL, Err: fmt.Errorf("reading anchor response (capsule remains valid and self_attested): %w", err)}, true, 0
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if readErr != nil {
+		// The status and headers arrived before the body broke: they still
+		// decide whether to retry and how long to wait. A 200 whose body was
+		// lost is retried (the endpoint is idempotent); any other status that
+		// is not a retryable refusal is final.
+		failed := Result{Anchored: false, URL: anchorURL, Err: fmt.Errorf("reading anchor response (HTTP %d; capsule remains valid and self_attested): %w", resp.StatusCode, readErr)}
+		if resp.StatusCode == http.StatusOK || retryableStatus(resp.StatusCode) {
+			return failed, true, retryAfterOf(resp.Header, now())
+		}
+		return failed, false, 0
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		failed := Result{Anchored: false, URL: anchorURL, Err: fmt.Errorf("anchor service returned HTTP %d: %s", resp.StatusCode, truncate(data, 300))}
-		switch resp.StatusCode {
-		case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-			return failed, true, retryAfterOf(resp.Header, time.Now())
+		if retryableStatus(resp.StatusCode) {
+			return failed, true, retryAfterOf(resp.Header, now())
 		}
 		return failed, false, 0
 	}
@@ -250,4 +273,12 @@ func truncate(b []byte, n int) string {
 		return string(b)
 	}
 	return string(b[:n]) + "...(truncated)"
+}
+
+func retryableStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
 }

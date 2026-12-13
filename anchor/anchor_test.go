@@ -4,8 +4,11 @@ package anchor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -151,6 +154,9 @@ func TestAnchor_RecoversAfterANinetySecondOutage(t *testing.T) {
 	if !res.Anchored {
 		t.Fatalf("a service back after 170 s must be anchored inside the 3 minute window: %v", res.Err)
 	}
+	if clk.t.Sub(time.Unix(0, 0)) > 180*time.Second {
+		t.Fatalf("a retry started after the 180 s window: clock at %v", clk.t.Sub(time.Unix(0, 0)))
+	}
 }
 
 func TestAnchor_Retries429HonouringRetryAfterOverTheBackoffCap(t *testing.T) {
@@ -246,5 +252,124 @@ func TestAnchor_ARetriedAttemptKeepsItsOwnTimeout(t *testing.T) {
 	res := Anchor(context.Background(), "aa11", Config{URL: srv.URL, Timeout: 50 * time.Millisecond, RetryWindow: 3 * time.Minute, Now: clk.now, Sleep: clk.sleep})
 	if !res.Anchored || calls.Load() != 2 {
 		t.Fatalf("a timed-out attempt must be retried, got anchored=%v calls=%d err=%v", res.Anchored, calls.Load(), res.Err)
+	}
+}
+
+func TestAnchor_ALastingOutageStopsAtTheWindowEnd(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	clk := &fakeClock{t: time.Unix(0, 0)}
+	res := Anchor(context.Background(), "aa11", Config{URL: srv.URL, RetryWindow: 3 * time.Minute, Now: clk.now, Sleep: clk.sleep})
+	if res.Anchored || clk.t.Sub(time.Unix(0, 0)) != 180*time.Second || calls.Load() < 5 {
+		t.Fatalf("want a final attempt exactly at 180 s, got anchored=%v clock=%v calls=%d", res.Anchored, clk.t.Sub(time.Unix(0, 0)), calls.Load())
+	}
+}
+
+func TestAnchor_TheCallersDeadlineEndsTheWindow(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "90")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	clk := &fakeClock{t: time.Now()}
+	ctx, cancel := context.WithDeadline(context.Background(), clk.t.Add(5*time.Second))
+	defer cancel()
+	res := Anchor(ctx, "aa11", Config{URL: srv.URL, RetryWindow: 3 * time.Minute, Now: clk.now, Sleep: clk.sleep})
+	if res.Anchored || len(clk.slept) != 0 {
+		t.Fatalf("a 90 s Retry-After past the caller's 5 s deadline must not be waited for, slept=%v", clk.slept)
+	}
+}
+
+func TestAnchor_ASleepErrorIsReportedWithTheLastFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	boom := errors.New("sleep broke")
+	res := Anchor(context.Background(), "aa11", Config{URL: srv.URL, RetryWindow: 3 * time.Minute,
+		Sleep: func(context.Context, time.Duration) error { return boom }})
+	if res.Anchored || res.Err == nil || !strings.Contains(res.Err.Error(), "sleep broke") || !strings.Contains(res.Err.Error(), "HTTP 503") {
+		t.Fatalf("want both the 503 and the sleep error, got %v", res.Err)
+	}
+}
+
+func TestAnchor_ABrokenBodyKeepsItsStatusAndRetryAfter(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		switch n {
+		case 1: // a 503 with Retry-After whose body is cut off
+			w.Header().Set("Retry-After", "90")
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			w.Write([]byte("x"))
+		default:
+			okReceipt(w)
+		}
+	}))
+	defer srv.Close()
+	clk := &fakeClock{t: time.Unix(0, 0)}
+	res := Anchor(context.Background(), "aa11", Config{URL: srv.URL, RetryWindow: 3 * time.Minute, Now: clk.now, Sleep: clk.sleep})
+	if !res.Anchored || len(clk.slept) != 1 || clk.slept[0] != 90*time.Second {
+		t.Fatalf("want the 90 s Retry-After honoured despite the cut body, got anchored=%v slept=%v", res.Anchored, clk.slept)
+	}
+}
+
+func TestAnchor_ABrokenBodyOnARefusalIsFinal(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte("x"))
+	}))
+	defer srv.Close()
+	clk := &fakeClock{t: time.Unix(0, 0)}
+	res := Anchor(context.Background(), "nothex", Config{URL: srv.URL, RetryWindow: 3 * time.Minute, Now: clk.now, Sleep: clk.sleep})
+	if res.Anchored || calls.Load() != 1 {
+		t.Fatalf("a 400 with a cut body is final, got calls=%d", calls.Load())
+	}
+}
+
+func TestAnchor_AnUnsupportedURLIsFinal(t *testing.T) {
+	clk := &fakeClock{t: time.Unix(0, 0)}
+	res := Anchor(context.Background(), "aa11", Config{URL: "ftp://example.invalid/x", RetryWindow: 3 * time.Minute, Now: clk.now, Sleep: clk.sleep})
+	if res.Anchored || res.Err == nil || len(clk.slept) != 0 {
+		t.Fatalf("a non-http URL must fail at once, got err=%v slept=%v", res.Err, clk.slept)
+	}
+}
+
+func TestRetryAfterOf(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	h := func(v string) http.Header { return http.Header{"Retry-After": []string{v}} }
+	cases := []struct {
+		name string
+		v    string
+		want time.Duration
+	}{
+		{"absent", "", 0},
+		{"seconds", "7", 7 * time.Second},
+		{"future date", now.Add(45 * time.Second).UTC().Format(http.TimeFormat), 45 * time.Second},
+		{"past date", now.Add(-time.Hour).UTC().Format(http.TimeFormat), 0},
+		{"negative", "-5", 0},
+		{"garbage", "soon", 0},
+		{"overflowing seconds", "9223372037", time.Duration(1<<63 - 1)},
+		{"beyond uint64", strconv.FormatUint(1<<63, 10) + "000", 0},
+	}
+	for _, c := range cases {
+		got := retryAfterOf(h(c.v), now)
+		if c.name == "beyond uint64" { // unparseable as a number: ignored, never negative
+			if got < 0 {
+				t.Errorf("%s: negative %v", c.name, got)
+			}
+			continue
+		}
+		if got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
 	}
 }

@@ -19,7 +19,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/action-state-group/capsule-emit-dapr/aacexport"
 	"github.com/action-state-group/capsule-emit-dapr/anchor"
@@ -65,9 +64,9 @@ func main() {
 	fmt.Println(string(out))
 
 	if *doAnchor {
-		ctx, cancel := context.WithTimeout(context.Background(), *anchorRetry+*anchorTimeout+time.Second)
-		defer cancel()
-		res := anchor.Anchor(ctx, capsuleID, anchor.Config{URL: *anchorURL, Timeout: *anchorTimeout, RetryWindow: *anchorRetry})
+		// The library bounds the call: each attempt by -anchor-timeout, and no
+		// retry starts after -anchor-retry.
+		res := anchor.Anchor(context.Background(), capsuleID, anchor.Config{URL: *anchorURL, Timeout: *anchorTimeout, RetryWindow: *anchorRetry})
 		if res.Anchored {
 			fmt.Fprintf(os.Stderr, "anchored: leaf_index=%d tree_size=%d entry_hash=%s\n", res.LeafIndex, res.TreeSize, res.EntryHash)
 			fmt.Fprintln(os.Stderr, "note: the printed capsule above is still assurance.attestation_mode=self_attested; "+
