@@ -1,0 +1,3 @@
+# The documented pre-push check; README.md, "Before every push". It runs the
+# steps of the `go` workflow's check job (.github/workflows/go.yml).
+scripts/check.sh
